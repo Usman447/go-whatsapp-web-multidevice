@@ -13,7 +13,9 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/config"
 	domainChatStorage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chatstorage"
+	"github.com/stretchr/testify/require"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"google.golang.org/protobuf/proto"
@@ -754,7 +756,7 @@ func TestStoredAudioDownloadPreservesFormat(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := storeExtractedMedia(t.TempDir(), rebuilt, tt.data)
+			got, err := storeExtractedMedia(t.Context(), t.TempDir(), rebuilt, tt.data)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -789,7 +791,7 @@ func TestAudioDownloadPreservesDeclaredMIME(t *testing.T) {
 	for _, mimeType := range []string{"audio/ogg; codecs=opus", "audio/aac", "audio/amr", "audio/amr-wb", "audio/mpeg"} {
 		t.Run(mimeType, func(t *testing.T) {
 			data := []byte{0, 1, 2, 3}
-			got, err := storeExtractedMedia(t.TempDir(), &waE2E.AudioMessage{Mimetype: proto.String(mimeType)}, data)
+			got, err := storeExtractedMedia(t.Context(), t.TempDir(), &waE2E.AudioMessage{Mimetype: proto.String(mimeType)}, data)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -840,7 +842,7 @@ func TestAudioDownloadMP3FrameValidation(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := storeExtractedMedia(t.TempDir(), &waE2E.AudioMessage{}, tt.data)
+			got, err := storeExtractedMedia(t.Context(), t.TempDir(), &waE2E.AudioMessage{}, tt.data)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -890,7 +892,7 @@ func TestDownloadFileStartsEachAttemptEmpty(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	f := downloadFile{file}
+	f := downloadFile{File: file, maxWireBytes: downloadWireLimit(t.Context(), false)}
 
 	// The same io.Copy shape as whatsmeow: a TeeReader source, so the copy
 	// goes through the destination's ReadFrom.
@@ -1435,12 +1437,66 @@ func TestExtractContextInfoOtherMessageTypes(t *testing.T) {
 		"order":                 {OrderMessage: &waE2E.OrderMessage{ContextInfo: ci}},
 		"group invite":          {GroupInviteMessage: &waE2E.GroupInviteMessage{ContextInfo: ci}},
 		"event":                 {EventMessage: &waE2E.EventMessage{ContextInfo: ci}},
+		"album":                 {AlbumMessage: &waE2E.AlbumMessage{ContextInfo: ci}},
 		"poll v3":               {PollCreationMessageV3: &waE2E.PollCreationMessage{ContextInfo: ci}},
 		"poll v4":               {PollCreationMessageV4: &waE2E.FutureProofMessage{Message: &waE2E.Message{PollCreationMessage: &waE2E.PollCreationMessage{ContextInfo: ci}}}},
 	}
 	for name, msg := range tests {
 		if got := ExtractContextInfo(msg).GetStanzaID(); got != "ABC123" {
 			t.Errorf("%s: StanzaID = %q, want %q", name, got, "ABC123")
+		}
+	}
+}
+
+func TestExtractContextInfoPreservesFieldPrecedence(t *testing.T) {
+	msg := &waE2E.Message{
+		ExtendedTextMessage: &waE2E.ExtendedTextMessage{},
+		ImageMessage:        &waE2E.ImageMessage{ContextInfo: &waE2E.ContextInfo{StanzaID: proto.String("unrelated")}},
+	}
+	require.Nil(t, ExtractContextInfo(msg))
+}
+
+func TestSanitizePhone(t *testing.T) {
+	for in, want := range map[string]string{
+		"628123456789012":         "628123456789012@s.whatsapp.net",  // 15 digits: still a user
+		"+628123456789012":        "+628123456789012@s.whatsapp.net", // + is not counted toward the cutoff
+		"1203630252461254":        "1203630252461254@g.us",           // over 15 digits: group
+		"120363025246125486@g.us": "120363025246125486@g.us",
+		"status@broadcast":        "status@broadcast",
+		"":                        "",
+	} {
+		got := in
+		SanitizePhone(&got)
+		if got != want {
+			t.Errorf("SanitizePhone(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestDownloadFileStopsAtWireLimit(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "media")
+	require.NoError(t, err)
+	defer file.Close()
+	const limit = 32
+	original := config.WhatsappSettingMaxDownloadSize
+	t.Cleanup(func() { config.WhatsappSettingMaxDownloadSize = original })
+	inline := WithInlineMediaLimit(t.Context(), "video")
+	config.WhatsappSettingMaxDownloadSize = 2 * InlineMediaMaxBytes
+	require.EqualValues(t, InlineMediaMaxBytes, downloadWireLimit(inline, false))
+	config.WhatsappSettingMaxDownloadSize = limit
+	require.EqualValues(t, limit+aesBlockSize+mediaHMACLength, downloadWireLimit(inline, true))
+	f := downloadFile{File: file, maxWireBytes: downloadWireLimit(t.Context(), false)}
+	for _, size := range []int{limit, limit + 8} {
+		body := bytes.NewReader(make([]byte, size))
+		n, err := io.Copy(f, io.TeeReader(body, io.Discard))
+		if size == limit {
+			require.NoError(t, err)
+			require.EqualValues(t, limit, n)
+		} else {
+			require.ErrorIs(t, err, context.Canceled)
+			require.ErrorIs(t, err, errFileTooLarge)
+			require.EqualValues(t, limit+1, n)
+			require.Equal(t, size-limit-1, body.Len())
 		}
 	}
 }

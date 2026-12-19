@@ -25,7 +25,7 @@ type Deps struct {
 	Newsletter domainNewsletter.INewsletterUsecase
 }
 
-// NewServer builds the MCPServer with the 7 consolidated tools registered.
+// NewServer builds the MCPServer with the 8 consolidated tools registered.
 func NewServer(deps Deps, resolver deviceResolver) *server.MCPServer {
 	s := server.NewMCPServer(
 		"WhatsApp Web Multidevice MCP Server",
@@ -35,6 +35,9 @@ func NewServer(deps Deps, resolver deviceResolver) *server.MCPServer {
 		// layer, before any handler runs (SEP-1303). Without this,
 		// inputValidator stays nil and the conditionals are advisory only.
 		server.WithInputSchemaValidation(),
+		// OAuth tokens only see and call what their scopes grant (see scopes.go).
+		server.WithToolFilter(scopeToolFilter),
+		server.WithToolHandlerMiddleware(scopeMiddleware),
 	)
 	InitMcpSend(deps.Send, resolver).AddSendTools(s)
 	InitMcpSchedule(deps.Schedule, resolver).AddScheduleTools(s)
@@ -43,5 +46,6 @@ func NewServer(deps Deps, resolver deviceResolver) *server.MCPServer {
 	InitMcpGroup(deps.Group, resolver).AddGroupTools(s)
 	InitMcpApp(deps.App, resolver).AddAppTools(s)
 	InitMcpNewsletter(deps.Newsletter, resolver).AddNewsletterTools(s)
+	InitMcpUser(deps.User, resolver).AddUserTools(s)
 	return s
 }

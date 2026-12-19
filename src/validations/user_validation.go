@@ -2,6 +2,7 @@ package validations
 
 import (
 	"context"
+	"regexp"
 	"strings"
 
 	domainUser "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/user"
@@ -46,6 +47,42 @@ func ValidateUserAvatar(ctx context.Context, request domainUser.AvatarRequest) e
 	return nil
 }
 
+func ValidateChangeAvatar(ctx context.Context, request domainUser.ChangeAvatarRequest) error {
+	if err := validation.ValidateStructWithContext(ctx, &request,
+		validation.Field(&request.Avatar, validation.Required),
+	); err != nil {
+		return pkgError.ValidationError(err.Error())
+	}
+	if request.Avatar.Size <= 0 {
+		return pkgError.ValidationError("avatar: file is empty.")
+	}
+	return nil
+}
+
+func ValidateChangePushName(ctx context.Context, request domainUser.ChangePushNameRequest) error {
+	request.PushName = strings.TrimSpace(request.PushName)
+	if err := validation.ValidateStructWithContext(ctx, &request,
+		validation.Field(&request.PushName, validation.Required),
+	); err != nil {
+		return pkgError.ValidationError(err.Error())
+	}
+	return nil
+}
+
+var blockContact = regexp.MustCompile(`^(\+?[1-9][0-9]{0,14}(@s\.whatsapp\.net)?|[0-9]+@lid)$`)
+
+func ValidateBlock(ctx context.Context, request domainUser.BlockRequest) error {
+	err := validation.ValidateStructWithContext(ctx, &request,
+		validation.Field(&request.Phone, validation.Required, validation.Match(blockContact).Error("must be an international phone number, phone JID or contact LID")),
+	)
+
+	if err != nil {
+		return pkgError.ValidationError(err.Error())
+	}
+
+	return nil
+}
+
 func ValidateBusinessProfile(ctx context.Context, request domainUser.BusinessProfileRequest) error {
 	err := validation.ValidateStructWithContext(ctx, &request,
 		validation.Field(&request.Phone, validation.Required),
@@ -55,5 +92,14 @@ func ValidateBusinessProfile(ctx context.Context, request domainUser.BusinessPro
 		return pkgError.ValidationError(err.Error())
 	}
 
+	return nil
+}
+
+func ValidateChangeAbout(ctx context.Context, request domainUser.ChangeAboutRequest) error {
+	if err := validation.ValidateStructWithContext(ctx, &request,
+		validation.Field(&request.About, validation.Required, validation.RuneLength(1, 139)),
+	); err != nil {
+		return pkgError.ValidationError(err.Error())
+	}
 	return nil
 }

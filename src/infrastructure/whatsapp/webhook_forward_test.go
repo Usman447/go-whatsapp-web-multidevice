@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/config"
@@ -54,8 +57,11 @@ func TestForwardPayloadToConfiguredWebhooks_PartialFailure(t *testing.T) {
 
 	originalSubmit := submitWebhookFn
 	var attempts []string
+	var attemptsMu sync.Mutex // URLs are delivered in parallel
 	submitWebhookFn = func(_ context.Context, _ map[string]any, url string, _ *chatstorage.DeviceWebhookConfig) error {
+		attemptsMu.Lock()
 		attempts = append(attempts, url)
+		attemptsMu.Unlock()
 		if strings.Contains(url, "fail") {
 			return errors.New("boom")
 		}
@@ -92,7 +98,7 @@ func TestForwardPayloadToConfiguredWebhooks_AllFail(t *testing.T) {
 }
 
 // A webhook stuck in retry backoff must not hold back the Chatwoot forward (#962).
-func TestForwardPayloadWithWebhookConfig_ChatwootNotBlockedByWebhook(t *testing.T) {
+func TestForwardPayloadToConfiguredWebhooks_ChatwootNotBlockedByWebhook(t *testing.T) {
 	origWebhooks, origEvents, origEnabled := config.WhatsappWebhook, config.WhatsappWebhookEvents, config.ChatwootEnabled
 	origSubmit, origClient := submitWebhookFn, getChatwootClientFn
 	t.Cleanup(func() {
@@ -118,7 +124,7 @@ func TestForwardPayloadWithWebhookConfig_ChatwootNotBlockedByWebhook(t *testing.
 	}
 
 	payload := map[string]any{"event": "message", "payload": map[string]any{"id": "MSG1"}}
-	if err := forwardPayloadWithWebhookConfig(context.Background(), payload, "message", nil); err != nil {
+	if err := forwardPayloadToConfiguredWebhooks(context.Background(), payload, "message"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -290,6 +296,29 @@ func TestEnqueueChatwootForwardRetrySkipsPermanentFailure(t *testing.T) {
 	}
 }
 
+func TestEnqueueChatwootForwardRetryLeavesOutRawMessage(t *testing.T) {
+	repo := &chatwootForwardQueueTestRepo{}
+	data := map[string]any{
+		"id":   "wa-raw-1",
+		"body": "hi",
+		"raw":  map[string]any{"message": map[string]any{"imageMessage": map[string]any{"mediaKey": "AQID"}}},
+	}
+
+	queued := enqueueChatwootForwardRetry(repo, "device-a@s.whatsapp.net", "message", map[string]any{"payload": data}, &chatwoot.HTTPStatusError{
+		StatusCode: http.StatusInternalServerError,
+		Op:         "create message",
+	})
+	if !queued || len(repo.events) != 1 {
+		t.Fatalf("queued = %v with %d events, want one queued event", queued, len(repo.events))
+	}
+	if got := repo.events[0].PayloadJSON; strings.Contains(got, "mediaKey") || !strings.Contains(got, `"body":"hi"`) {
+		t.Fatalf("queued payload = %s, want the parsed fields without raw", got)
+	}
+	if _, ok := data["raw"]; !ok {
+		t.Fatal("the live payload must keep raw for the webhook legs")
+	}
+}
+
 // retryWorkerTestRepo records which terminal action the retry worker takes for a
 // due event so a test can distinguish "rescheduled" from "marked done/deleted".
 type retryWorkerTestRepo struct {
@@ -313,6 +342,16 @@ func (r *retryWorkerTestRepo) MarkChatwootForwardEventDone(id int64) error {
 	return nil
 }
 
+func TestCancelledChatwootRetryWorkerLeavesQueueUntouched(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	repo := &retryWorkerTestRepo{due: []*chatstorage.ChatwootForwardEvent{{ID: 7}}}
+	RunChatwootForwardRetryWorker(ctx, repo)
+	if len(repo.doneIDs)+len(repo.failedIDs) != 0 {
+		t.Fatal("retry worker started another job after cancellation")
+	}
+}
+
 func TestProcessDueChatwootForwardRetriesReschedulesOnRegistryUnavailable(t *testing.T) {
 	// Reproduces the P1 data-loss bug: when the registry is uninitialized, a due
 	// retry must be rescheduled, NOT marked done (which deletes it without ever
@@ -329,7 +368,7 @@ func TestProcessDueChatwootForwardRetriesReschedulesOnRegistryUnavailable(t *tes
 		},
 	}
 
-	processDueChatwootForwardRetries(repo)
+	processDueChatwootForwardRetries(t.Context(), repo)
 
 	if len(repo.doneIDs) != 0 {
 		t.Fatalf("retry job must not be marked done on nil registry, got done=%v", repo.doneIDs)
@@ -398,7 +437,7 @@ func TestGetWebhookConfigForDevice_NoDeviceID(t *testing.T) {
 	config.WhatsappWebhook = []string{"https://global-webhook.com"}
 	defer func() { config.WhatsappWebhook = originalWebhooks }()
 
-	config, err := getWebhookConfigForDevice("")
+	config, err := (webhookDeviceIdentity{payloadID: ""}).webhookConfig(t.Context(), false)
 	if err != nil {
 		t.Fatalf("expected no error, got %v", err)
 	}
@@ -418,7 +457,7 @@ func TestGetWebhookConfigForDevice_DeviceNotFound(t *testing.T) {
 	}
 	defer func() { webhookStorageForTest = originalStorageForTest }()
 
-	config, err := getWebhookConfigForDevice("unknown-device-jid@s.whatsapp.net")
+	config, err := (webhookDeviceIdentity{payloadID: "unknown-device-jid@s.whatsapp.net"}).webhookConfig(t.Context(), false)
 	if err != nil {
 		t.Fatalf("expected no error, got %v", err)
 	}
@@ -442,7 +481,7 @@ func TestGetWebhookConfigForDevice_FallbackToGlobal(t *testing.T) {
 	}
 	defer func() { webhookStorageForTest = originalStorageForTest }()
 
-	config, err := getWebhookConfigForDevice("6289600000000@s.whatsapp.net")
+	config, err := (webhookDeviceIdentity{payloadID: "6289600000000@s.whatsapp.net"}).webhookConfig(t.Context(), false)
 	if err != nil {
 		t.Fatalf("expected no error, got %v", err)
 	}
@@ -466,7 +505,7 @@ func TestGetWebhookConfigForDevice_DeviceSpecificOverride(t *testing.T) {
 	}
 	defer func() { webhookStorageForTest = originalStorageForTest }()
 
-	config, err := getWebhookConfigForDevice("6289600000000@s.whatsapp.net")
+	config, err := (webhookDeviceIdentity{payloadID: "6289600000000@s.whatsapp.net"}).webhookConfig(t.Context(), false)
 	if err != nil {
 		t.Fatalf("expected no error, got %v", err)
 	}
@@ -482,8 +521,8 @@ func TestForwardPayloadToConfiguredWebhooks_WithDeviceSpecificWebhook(t *testing
 	ctx := context.Background()
 	deviceWebhookURL := "https://device-specific-webhook.com"
 	payload := map[string]any{
-		"foo":       "bar",
-		"device_id": "6289600000000@s.whatsapp.net",
+		"foo":        "bar",
+		"device_jid": "6289600000000@s.whatsapp.net",
 	}
 
 	originalWebhooks := config.WhatsappWebhook
@@ -522,8 +561,8 @@ func TestForwardPayloadToConfiguredWebhooks_WithDeviceSpecificWebhook(t *testing
 func TestForwardPayloadToConfiguredWebhooks_DeviceWebhookCleared_FallsBackToGlobal(t *testing.T) {
 	ctx := context.Background()
 	payload := map[string]any{
-		"foo":       "bar",
-		"device_id": "6289600000000@s.whatsapp.net",
+		"foo":        "bar",
+		"device_jid": "6289600000000@s.whatsapp.net",
 	}
 
 	originalWebhooks := config.WhatsappWebhook
@@ -560,45 +599,148 @@ func TestForwardPayloadToConfiguredWebhooks_DeviceWebhookCleared_FallsBackToGlob
 	}
 }
 
-// TestForwardPayloadToConfiguredWebhooks_DeviceLookupError_FallsBackToGlobal verifies that a
-// transient storage error while resolving the device webhook config does not abort forwarding:
-// the event must still be delivered using the global webhook config. The function's contract is
-// to only return an error when all webhook deliveries fail — a config lookup failure is not a
-// delivery failure.
-func TestForwardPayloadToConfiguredWebhooks_DeviceLookupError_FallsBackToGlobal(t *testing.T) {
-	ctx := context.Background()
-	payload := map[string]any{
-		"foo":       "bar",
-		"device_id": "6289600000000@s.whatsapp.net",
-	}
+func TestWebhookPolicyLookupRetry(t *testing.T) {
+	const deviceURL, globalURL = "https://device.test/hook", "https://global.test/hook"
+	readErr := errors.New("device policy unavailable")
+	for _, tc := range []struct {
+		name      string
+		stillDown bool
+		merge     bool
+		wantURLs  []string
+	}{
+		{name: "unavailable", stillDown: true},
+		{name: "unavailable with merge", stillDown: true, merge: true},
+		{name: "recovered device override", wantURLs: []string{deviceURL}},
+		{name: "recovered with merge", merge: true, wantURLs: []string{deviceURL, globalURL}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				origURLs, origMerge, origChatwoot := config.WhatsappWebhook, config.WhatsappWebhookDeviceMergeGlobal, config.ChatwootEnabled
+				origLookup, origSubmit, origClient := webhookStorageForTest, submitWebhookFn, getChatwootClientFn
+				defer func() {
+					config.WhatsappWebhook, config.WhatsappWebhookDeviceMergeGlobal, config.ChatwootEnabled = origURLs, origMerge, origChatwoot
+					webhookStorageForTest, submitWebhookFn, getChatwootClientFn = origLookup, origSubmit, origClient
+				}()
+				config.WhatsappWebhook, config.WhatsappWebhookDeviceMergeGlobal, config.ChatwootEnabled = []string{globalURL}, tc.merge, true
+				attempts, chatwootCalls := 0, 0
+				getChatwootClientFn = func(string) (*chatwoot.ResolvedConfig, error) {
+					chatwootCalls++
+					return nil, nil
+				}
+				webhookStorageForTest = func(string) (*chatstorage.DeviceRecord, error) {
+					attempts++
+					if attempts == 1 || tc.stillDown {
+						return nil, readErr
+					}
+					url := deviceURL
+					return &chatstorage.DeviceRecord{WebhookURL: &url}, nil
+				}
+				delivered := make(chan string, 4)
+				submitWebhookFn = func(_ context.Context, _ map[string]any, url string, _ *chatstorage.DeviceWebhookConfig) error {
+					if attempts < 2 || tc.stillDown {
+						t.Errorf("webhook submission before policy resolved: %s", url)
+					}
+					delivered <- url
+					return nil
+				}
 
-	originalWebhooks := config.WhatsappWebhook
-	config.WhatsappWebhook = []string{"https://global-webhook.com"}
-	defer func() { config.WhatsappWebhook = originalWebhooks }()
-
-	originalStorageForTest := webhookStorageForTest
-	webhookStorageForTest = func(deviceJID string) (*chatstorage.DeviceRecord, error) {
-		return nil, errors.New("database is locked")
+				err := forwardPayloadToConfiguredWebhooks(context.Background(), map[string]any{"device_jid": "device-a"}, "message")
+				synctest.Wait()
+				if (tc.stillDown && !errors.Is(err, readErr)) || (!tc.stillDown && err != nil) {
+					t.Errorf("unexpected forward error: %v", err)
+				}
+				if attempts != 2 || chatwootCalls != 1 {
+					t.Errorf("got %d policy reads and %d Chatwoot calls", attempts, chatwootCalls)
+				}
+				close(delivered)
+				var urls []string
+				for url := range delivered {
+					urls = append(urls, url)
+				}
+				slices.Sort(urls)
+				if !slices.Equal(urls, tc.wantURLs) {
+					t.Errorf("delivered to %v, want %v", urls, tc.wantURLs)
+				}
+			})
+		})
 	}
-	defer func() { webhookStorageForTest = originalStorageForTest }()
+}
 
-	var calledURLs []string
-	originalSubmit := submitWebhookFn
-	submitWebhookFn = func(_ context.Context, _ map[string]any, url string, _ *chatstorage.DeviceWebhookConfig) error {
-		calledURLs = append(calledURLs, url)
-		return nil
-	}
-	defer func() { submitWebhookFn = originalSubmit }()
+func TestWebhookPolicyRetryKeepsEmittingCompanion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		deliveries := captureDeviceWebhooks(t)
+		slot := companionInstance("auto-slot", "12345", 2)
+		// The webhook is stored under a named row found by its AD JID, not by the auto-slot ID.
+		slot.SetChatStorage(deviceEventConfigRepo{})
+		ad, bare := slot.ADJID(), slot.JID()
+		url := "https://device.test/hook"
+		reads := 0
+		webhookStorageForTest = func(key string) (*chatstorage.DeviceRecord, error) {
+			if key != ad {
+				t.Fatalf("lookup used %q, want original companion %q", key, ad)
+			}
+			reads++
+			if reads == 1 {
+				slot.ResetClient()
+				return nil, errors.New("device policy unavailable")
+			}
+			return &chatstorage.DeviceRecord{DeviceID: "named-slot", WebhookURL: &url}, nil
+		}
 
-	if err := forwardPayloadToConfiguredWebhooks(ctx, payload, "message"); err != nil {
-		t.Fatalf("device config lookup failure must not abort forwarding, got error: %v", err)
-	}
+		err := forwardPayloadToConfiguredWebhooks(ContextWithDevice(context.Background(), slot), map[string]any{"device_jid": bare}, "message")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if delivered := recvWebhook(t, deliveries); delivered.url != url || reads != 2 {
+			t.Errorf("got %s after %d lookups, want original device after retry", delivered.url, reads)
+		}
+	})
+}
 
-	if len(calledURLs) != 1 {
-		t.Fatalf("expected 1 webhook call (global fallback), got %d: %v", len(calledURLs), calledURLs)
-	}
-	if calledURLs[0] != "https://global-webhook.com" {
-		t.Fatalf("expected global webhook, got %s", calledURLs[0])
+func TestWebhookPolicyRetryRequiresOriginalDeviceRecord(t *testing.T) {
+	const globalURL = "https://global.example.test/webhook"
+	for _, tc := range []struct {
+		name       string
+		bareRecord *chatstorage.DeviceRecord
+		wantGlobal bool
+	}{
+		{name: "logout removed both JIDs"},
+		{name: "bare JID now belongs to a sibling", bareRecord: &chatstorage.DeviceRecord{DeviceID: "sibling"}},
+		{name: "original legacy slot has no override", bareRecord: &chatstorage.DeviceRecord{DeviceID: "original"}, wantGlobal: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				deliveries := captureDeviceWebhooks(t)
+				slot := companionInstance("original", "12345", 2)
+				ad, bare := slot.ADJID(), slot.JID()
+				var reads []string
+				webhookStorageForTest = func(key string) (*chatstorage.DeviceRecord, error) {
+					reads = append(reads, key)
+					if len(reads) == 1 {
+						slot.ResetClient()
+						return nil, errors.New("device policy unavailable")
+					}
+					if key == bare {
+						return tc.bareRecord, nil
+					}
+					return nil, nil
+				}
+				err := forwardPayloadToConfiguredWebhooks(ContextWithDevice(context.Background(), slot), map[string]any{"device_jid": bare}, "message")
+				if !slices.Equal(reads, []string{ad, ad, bare}) {
+					t.Fatalf("unexpected policy reads: %v", reads)
+				}
+				if tc.wantGlobal {
+					if err != nil {
+						t.Fatal(err)
+					}
+					if delivery := recvWebhook(t, deliveries); delivery.url != globalURL {
+						t.Errorf("delivered to %q, want global webhook", delivery.url)
+					}
+				} else if err == nil || len(deliveries) != 0 {
+					t.Errorf("unresolved device: err=%v, deliveries=%d", err, len(deliveries))
+				}
+			})
+		})
 	}
 }
 
@@ -610,8 +752,8 @@ func TestForwardPayloadToConfiguredWebhooks_DeviceWebhookOnly_NoGlobal(t *testin
 	ctx := context.Background()
 	deviceWebhookURL := "https://device-only-webhook.example.com"
 	payload := map[string]any{
-		"foo":       "bar",
-		"device_id": "6289600000000@s.whatsapp.net",
+		"foo":        "bar",
+		"device_jid": "6289600000000@s.whatsapp.net",
 	}
 
 	// Ensure no global webhook is configured
@@ -648,75 +790,75 @@ func TestForwardPayloadToConfiguredWebhooks_DeviceWebhookOnly_NoGlobal(t *testin
 	}
 }
 
-// TestAddWebhookSessionID pins the issue #578 enrichment: webhook payloads gain a
-// session_id derived from their device_id (JID) so multi-tenant consumers can map
-// an event back to the session they registered, while device_id stays the JID.
-func TestAddWebhookSessionID(t *testing.T) {
-	orig := sessionIDForJIDFn
-	defer func() { sessionIDForJIDFn = orig }()
+// TestAddWebhookDeviceID pins the issue #578 enrichment: webhook payloads carry
+// the device_id REST uses, resolved from device_jid, so multi-tenant consumers can
+// map an event back to the device they registered.
+func TestAddWebhookDeviceID(t *testing.T) {
+	orig := deviceIDForJIDFn
+	defer func() { deviceIDForJIDFn = orig }()
 
-	t.Run("injects session_id resolved from device_id", func(t *testing.T) {
-		sessionIDForJIDFn = func(jid string) string {
+	t.Run("injects device_id resolved from device_jid", func(t *testing.T) {
+		deviceIDForJIDFn = func(jid string) string {
 			if jid == "556283088170@s.whatsapp.net" {
 				return "org_2"
 			}
 			return ""
 		}
-		payload := map[string]any{"device_id": "556283088170@s.whatsapp.net"}
-		addWebhookSessionID(payload)
-		if payload["session_id"] != "org_2" {
-			t.Fatalf("expected session_id=org_2, got %v", payload["session_id"])
+		payload := map[string]any{"device_jid": "556283088170@s.whatsapp.net"}
+		addWebhookDeviceID(payload)
+		if payload["device_id"] != "org_2" {
+			t.Fatalf("expected device_id=org_2, got %v", payload["device_id"])
 		}
-		// device_id must remain the JID (backward-compatible).
-		if payload["device_id"] != "556283088170@s.whatsapp.net" {
-			t.Fatalf("device_id must be unchanged, got %v", payload["device_id"])
-		}
-	})
-
-	t.Run("no session_id when JID is unmapped", func(t *testing.T) {
-		sessionIDForJIDFn = func(string) string { return "" }
-		payload := map[string]any{"device_id": "unknown@s.whatsapp.net"}
-		addWebhookSessionID(payload)
-		if _, ok := payload["session_id"]; ok {
-			t.Fatalf("expected no session_id for unmapped JID, got %v", payload["session_id"])
+		// device_jid keeps the account JID.
+		if payload["device_jid"] != "556283088170@s.whatsapp.net" {
+			t.Fatalf("device_jid must be unchanged, got %v", payload["device_jid"])
 		}
 	})
 
-	t.Run("does not overwrite an existing session_id", func(t *testing.T) {
-		sessionIDForJIDFn = func(string) string { return "resolved" }
-		payload := map[string]any{"device_id": "x@s.whatsapp.net", "session_id": "preset"}
-		addWebhookSessionID(payload)
-		if payload["session_id"] != "preset" {
-			t.Fatalf("expected existing session_id to be preserved, got %v", payload["session_id"])
+	t.Run("no device_id when JID is unmapped", func(t *testing.T) {
+		deviceIDForJIDFn = func(string) string { return "" }
+		payload := map[string]any{"device_jid": "unknown@s.whatsapp.net"}
+		addWebhookDeviceID(payload)
+		if _, ok := payload["device_id"]; ok {
+			t.Fatalf("expected no device_id for unmapped JID, got %v", payload["device_id"])
+		}
+	})
+
+	t.Run("does not overwrite an existing device_id", func(t *testing.T) {
+		deviceIDForJIDFn = func(string) string { return "resolved" }
+		payload := map[string]any{"device_jid": "x@s.whatsapp.net", "device_id": "preset"}
+		addWebhookDeviceID(payload)
+		if payload["device_id"] != "preset" {
+			t.Fatalf("expected existing device_id to be preserved, got %v", payload["device_id"])
 		}
 	})
 }
 
-// TestSessionIDForJIDEmpty pins the empty-JID guard: it must short-circuit to ""
+// TestDeviceIDForJIDEmpty pins the empty-JID guard: it must short-circuit to ""
 // before touching the device manager, regardless of global manager state.
-func TestSessionIDForJIDEmpty(t *testing.T) {
-	if got := sessionIDForJID(""); got != "" {
-		t.Fatalf("expected empty session id for empty jid, got %q", got)
+func TestDeviceIDForJIDEmpty(t *testing.T) {
+	if got := deviceIDForJID(""); got != "" {
+		t.Fatalf("expected empty device id for empty jid, got %q", got)
 	}
 }
 
-// TestForwardPayloadInjectsSessionID verifies the session id is enriched in the
+// TestForwardPayloadInjectsDeviceID verifies the device id is enriched in the
 // real forward path before reaching the webhook submitter.
-func TestForwardPayloadInjectsSessionID(t *testing.T) {
+func TestForwardPayloadInjectsDeviceID(t *testing.T) {
 	ctx := context.Background()
 
 	originalWebhooks := config.WhatsappWebhook
 	config.WhatsappWebhook = []string{"https://test.com"}
 	defer func() { config.WhatsappWebhook = originalWebhooks }()
 
-	origResolve := sessionIDForJIDFn
-	sessionIDForJIDFn = func(jid string) string {
+	origResolve := deviceIDForJIDFn
+	deviceIDForJIDFn = func(jid string) string {
 		if jid == "556283088170@s.whatsapp.net" {
 			return "org_2"
 		}
 		return ""
 	}
-	defer func() { sessionIDForJIDFn = origResolve }()
+	defer func() { deviceIDForJIDFn = origResolve }()
 
 	var captured map[string]any
 	originalSubmit := submitWebhookFn
@@ -726,14 +868,34 @@ func TestForwardPayloadInjectsSessionID(t *testing.T) {
 	}
 	defer func() { submitWebhookFn = originalSubmit }()
 
-	payload := map[string]any{"event": "message", "device_id": "556283088170@s.whatsapp.net"}
+	payload := map[string]any{"event": "message", "device_jid": "556283088170@s.whatsapp.net"}
 	if err := forwardPayloadToConfiguredWebhooks(ctx, payload, "message"); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if captured == nil {
 		t.Fatal("expected submitWebhookFn to be invoked")
 	}
-	if captured["session_id"] != "org_2" {
-		t.Fatalf("expected forwarded payload session_id=org_2, got %v", captured["session_id"])
+	if captured["device_id"] != "org_2" {
+		t.Fatalf("expected forwarded payload device_id=org_2, got %v", captured["device_id"])
+	}
+}
+
+// Sibling slots share the bare number, so the JID lookup alone could name either;
+// the emitting slot from the context must win.
+func TestForwardPayloadDeviceIDPrefersEmittingSlot(t *testing.T) {
+	got := captureDeviceWebhooks(t)
+	deviceIDForJIDFn = func(string) string { return "sales" }
+
+	bare := "6281200000001@s.whatsapp.net"
+	support := &DeviceInstance{id: "support", jid: bare, adJID: "6281200000001:13@s.whatsapp.net"}
+	ctx := ContextWithDevice(context.Background(), support)
+	payload := map[string]any{"event": EventTypeMessage, "device_jid": bare, "payload": map[string]any{}}
+	if err := forwardPayloadToConfiguredWebhooks(ctx, payload, EventTypeMessage); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	delivered := recvWebhook(t, got)
+	if delivered.body["device_id"] != "support" || delivered.body["device_jid"] != bare {
+		t.Fatalf("expected device_id=support and device_jid=%s, got %v / %v", bare, delivered.body["device_id"], delivered.body["device_jid"])
 	}
 }

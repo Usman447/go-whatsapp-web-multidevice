@@ -77,7 +77,7 @@ func (c *fakeMediaCDN) install(service *serviceMessage) {
 
 func writeFakeMedia(storageLocation string) (utils.ExtractedMedia, error) {
 	path := filepath.Join(storageLocation, "image.jpg")
-	return utils.ExtractedMedia{MediaPath: path, MimeType: "image/jpeg"}, os.WriteFile(path, []byte("jpeg"), 0o600)
+	return utils.ExtractedMedia{MediaPath: path, MimeType: "image/jpeg", FileSize: 4}, os.WriteFile(path, []byte("jpeg"), 0o600)
 }
 
 const expiredImageURL = "https://mmg.whatsapp.net/v/t62.7118-24/expired.enc?oh=old"
@@ -137,6 +137,7 @@ func TestDownloadMediaRecoversChangedCopyAndReusesItOnNextDownload(t *testing.T)
 	first, err := downloadExpiredImage(f)
 	require.NoError(t, err)
 	require.NotEmpty(t, first.FilePath)
+	require.EqualValues(t, 4, first.FileSize)
 	require.Equal(t, 1, cdn.reuploadCalls)
 	require.Equal(t, 1, cdn.fetchCalls, "the re-uploaded file is downloaded once")
 
@@ -231,4 +232,19 @@ func TestDownloadMediaStillRejectsHashMismatchOutsideReupload(t *testing.T) {
 	require.ErrorIs(t, err, whatsmeow.ErrInvalidMediaEncSHA256)
 	require.Zero(t, cdn.reuploadCalls)
 	require.Zero(t, cdn.fetchCalls)
+}
+
+func TestInlineDownloadRejectsAnnouncedSizeBeforeFetching(t *testing.T) {
+	f, cdn := newMediaRetryFixture(t)
+	stored := storedExpiredImage(t, f)
+	update := domainChatStorage.MessageMedia{URL: stored.URL, DirectPath: stored.DirectPath, FileSHA256: stored.FileSHA256, FileEncSHA256: stored.FileEncSHA256, FileLength: utils.InlineMediaMaxBytes + 1}
+	require.NoError(t, f.repo.UpdateMessageMedia(scopeDeviceA, scopeGroup.String(), stored.ID, update))
+	_, err := f.service.DownloadMedia(scopeContext(scopeDeviceA), domainMessage.DownloadMediaRequest{MessageID: stored.ID, Phone: scopeGroup.String(), Inline: true})
+	require.ErrorContains(t, err, "image is 5242881 bytes")
+	require.Zero(t, cdn.reuploadCalls)
+	entries, err := os.ReadDir(config.PathMedia)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+	_, err = downloadExpiredImage(f)
+	require.NoError(t, err, "path downloads retain the service download limit")
 }

@@ -24,16 +24,13 @@ func InitMcpGroup(groupService domainGroup.IGroupUsecase, resolver deviceResolve
 
 func (h *GroupHandler) AddGroupTools(mcpServer *server.MCPServer) {
 	tool := mcpg.NewTool("whatsapp_group",
-		mcpg.WithDescription("Manage WhatsApp groups: create, join_with_link, leave, info, participants, add/remove/promote/demote participants, invite_link, set_name, set_topic, set_settings (announce/locked), join_requests, manage_join_requests."),
+		mcpg.WithDescription("Manage WhatsApp groups: create, join_with_link, info_from_link (preview without joining), leave, info, participants (paged roster), add/remove/promote/demote participants, invite_link, set_name, set_topic, set_settings (announce, locked, member_add_mode, join_approval), set_photo (from URL), remove_photo, join_requests (paged), manage_join_requests."),
 		mcpg.WithTitleAnnotation("Group Management"),
 		mcpg.WithReadOnlyHintAnnotation(false),
 		mcpg.WithDestructiveHintAnnotation(true),
 		mcpg.WithIdempotentHintAnnotation(false),
 		mcpg.WithRawInputSchema(json.RawMessage(groupSchema)),
 	)
-	// NewTool defaults InputSchema.Type to "object"; clear it so only
-	// RawInputSchema is set, or MarshalJSON rejects the tool as conflicting.
-	tool.InputSchema = mcpg.ToolInputSchema{}
 	mcpServer.AddTool(tool, h.handleGroup)
 }
 
@@ -71,6 +68,14 @@ func (h *GroupHandler) handleGroup(ctx context.Context, request mcpg.CallToolReq
 		}
 		structured := map[string]any{"group_id": joinedID, "invite_link": link}
 		return mcpg.NewToolResultStructured(structured, fmt.Sprintf("Joined group %s", joinedID)), nil
+	case "info_from_link":
+		resp, err := h.groupService.GetGroupInfoFromLink(ctx, domainGroup.GetGroupInfoFromLinkRequest{
+			Link: strings.TrimSpace(request.GetString("invite_link", "")),
+		})
+		if err != nil {
+			return mcpg.NewToolResultError(err.Error()), nil
+		}
+		return mcpg.NewToolResultStructuredOnly(resp), nil
 	case "leave":
 		if err := h.groupService.LeaveGroup(ctx, domainGroup.LeaveGroupRequest{GroupID: groupID}); err != nil {
 			return mcpg.NewToolResultError(err.Error()), nil
@@ -83,7 +88,11 @@ func (h *GroupHandler) handleGroup(ctx context.Context, request mcpg.CallToolReq
 		}
 		return mcpg.NewToolResultStructuredOnly(resp), nil
 	case "participants":
-		resp, err := h.groupService.GetGroupParticipants(ctx, domainGroup.GetGroupParticipantsRequest{GroupID: groupID})
+		resp, err := h.groupService.GetGroupParticipants(ctx, domainGroup.GetGroupParticipantsRequest{
+			GroupID: groupID,
+			Limit:   request.GetInt("limit", 0),
+			Offset:  request.GetInt("offset", 0),
+		})
 		if err != nil {
 			return mcpg.NewToolResultError(err.Error()), nil
 		}
@@ -124,29 +133,71 @@ func (h *GroupHandler) handleGroup(ctx context.Context, request mcpg.CallToolReq
 		return mcpg.NewToolResultText(fmt.Sprintf("Updated group %s topic", groupID)), nil
 	case "set_settings":
 		args := request.GetArguments()
-		applied := []string{}
-		if _, ok := args["announce"]; ok {
-			if err := h.groupService.SetGroupAnnounce(ctx, domainGroup.SetGroupAnnounceRequest{
-				GroupID: groupID, Announce: request.GetBool("announce", false),
-			}); err != nil {
-				return mcpg.NewToolResultError(err.Error()), nil
+		var applied []string
+		// Each setting is a separate WhatsApp request. Preserve the order
+		// and let callers know which changes succeeded before a failure.
+		for _, field := range []string{"announce", "locked", "member_add_mode", "join_approval"} {
+			if _, ok := args[field]; !ok {
+				continue
 			}
-			applied = append(applied, "announce")
-		}
-		if _, ok := args["locked"]; ok {
-			if err := h.groupService.SetGroupLocked(ctx, domainGroup.SetGroupLockedRequest{
-				GroupID: groupID, Locked: request.GetBool("locked", false),
-			}); err != nil {
-				return mcpg.NewToolResultError(err.Error()), nil
+			switch field {
+			case "announce":
+				err = h.groupService.SetGroupAnnounce(ctx, domainGroup.SetGroupAnnounceRequest{
+					GroupID: groupID, Announce: request.GetBool(field, false),
+				})
+			case "locked":
+				err = h.groupService.SetGroupLocked(ctx, domainGroup.SetGroupLockedRequest{
+					GroupID: groupID, Locked: request.GetBool(field, false),
+				})
+			case "member_add_mode":
+				err = h.groupService.SetGroupMemberAddMode(ctx, domainGroup.SetGroupMemberAddModeRequest{
+					GroupID: groupID, MemberAddMode: request.GetString(field, ""),
+				})
+			case "join_approval":
+				required, ok := args[field].(bool)
+				if !ok {
+					return mcpg.NewToolResultError("join_approval must be a boolean"), nil
+				}
+				err = h.groupService.SetGroupJoinApproval(ctx, domainGroup.SetGroupJoinApprovalRequest{
+					GroupID: groupID, JoinApproval: &required,
+				})
 			}
-			applied = append(applied, "locked")
+			if err != nil {
+				detail := fmt.Sprintf("Could not update %s: %v", field, err)
+				if len(applied) > 0 {
+					detail += ". Already updated " + strings.Join(applied, ", ")
+				}
+				return mcpg.NewToolResultError(detail), nil
+			}
+			applied = append(applied, field)
 		}
 		if len(applied) == 0 {
-			return mcpg.NewToolResultError("set_settings requires announce and/or locked"), nil
+			return mcpg.NewToolResultError("set_settings requires announce, locked, member_add_mode or join_approval"), nil
 		}
 		return mcpg.NewToolResultText(fmt.Sprintf("Updated %s for group %s", strings.Join(applied, "+"), groupID)), nil
+	case "set_photo", "remove_photo":
+		photoReq := domainGroup.SetGroupPhotoRequest{GroupID: groupID}
+		message := "Removed group photo"
+		if action == "set_photo" {
+			// An empty URL would reach the usecase as a removal.
+			photoReq.PhotoURL = strings.TrimSpace(request.GetString("photo_url", ""))
+			if photoReq.PhotoURL == "" {
+				return mcpg.NewToolResultError("set_photo requires photo_url; use remove_photo to remove the photo"), nil
+			}
+			message = "Updated group photo"
+		}
+		pictureID, err := h.groupService.SetGroupPhoto(ctx, photoReq)
+		if err != nil {
+			return mcpg.NewToolResultError(err.Error()), nil
+		}
+		resp := domainGroup.SetGroupPhotoResponse{PictureID: pictureID, Message: message}
+		return mcpg.NewToolResultStructured(resp, fmt.Sprintf("%s for %s", message, groupID)), nil
 	case "join_requests":
-		resp, err := h.groupService.GetGroupRequestParticipants(ctx, domainGroup.GetGroupRequestParticipantsRequest{GroupID: groupID})
+		resp, err := h.groupService.GetGroupRequestParticipants(ctx, domainGroup.GetGroupRequestParticipantsRequest{
+			GroupID: groupID,
+			Limit:   request.GetInt("limit", 0),
+			Offset:  request.GetInt("offset", 0),
+		})
 		if err != nil {
 			return mcpg.NewToolResultError(err.Error()), nil
 		}

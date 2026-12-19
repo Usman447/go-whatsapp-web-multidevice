@@ -9,6 +9,18 @@ import (
 	"go.mau.fi/whatsmeow/types"
 )
 
+func TestParsePhoneJIDAcceptsPhoneNumbersAndDeviceJIDs(t *testing.T) {
+	want := types.NewJID("123456789012345", types.DefaultUserServer)
+	for _, phone := range []string{
+		want.User, " +" + want.User + " ", want.String(), want.User + ":7@s.whatsapp.net",
+	} {
+		got, err := ParsePhoneJID(phone)
+		if err != nil || got != want {
+			t.Errorf("ParsePhoneJID(%q) = %v, %v; want %v", phone, got, err, want)
+		}
+	}
+}
+
 type fakeWhatsappLookup struct {
 	phones        []string
 	numberResults []types.IsOnWhatsAppResponse
@@ -16,6 +28,21 @@ type fakeWhatsappLookup struct {
 	userInfo      map[types.JID]types.UserInfo
 	userInfoErr   error
 	userInfoJIDs  []types.JID
+}
+
+type cancelledLookup struct{ fakeWhatsappLookup }
+
+func (*cancelledLookup) IsOnWhatsApp(ctx context.Context, _ []string) ([]types.IsOnWhatsAppResponse, error) {
+	return nil, ctx.Err()
+}
+
+func TestRecipientLookupHonorsParentCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, _, err := ResolveOnWhatsapp(ctx, &cancelledLookup{}, types.NewJID("12025550111", types.DefaultUserServer))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("lookup ignored request cancellation: %v", err)
+	}
 }
 
 func (f *fakeWhatsappLookup) IsOnWhatsApp(_ context.Context, phones []string) ([]types.IsOnWhatsAppResponse, error) {
@@ -104,7 +131,7 @@ func TestResolveOnWhatsapp(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, on, err := ResolveOnWhatsapp(tc.lookup, tc.jid)
+			got, on, err := ResolveOnWhatsapp(t.Context(), tc.lookup, tc.jid)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("ResolveOnWhatsapp() error = nil, want an error")

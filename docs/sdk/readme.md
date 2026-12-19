@@ -1,0 +1,169 @@
+# Official GOWA SDKs
+
+Use the OpenAPI `info.version` shipped with your GOWA release to select a
+compatible SDK. GOWA v10.7.0 uses OpenAPI 10.7.0. The packages ship separately.
+Until a package is available, generate it from the [server contract](../openapi.yaml).
+
+| SDK | Install once published for OpenAPI 10.7.0 |
+| --- | --- |
+| Go | `go get github.com/aldinokemal/gowa-sdk-go/v10@v10.7.0` |
+| Node / TypeScript | `npm install @aldinokemal2104/gowa-sdk-node@10.7.0` |
+| PHP | `composer require aldinokemal/gowa-sdk-php:10.7.0` |
+
+## Chat labels and notifications
+
+Existing clients can keep reading chats. REST omits label IDs by default so that Go SDK v10.6.0 can decode the response.
+Check the [server flags and permissions](../migrasi-v10.md#chat-labels-and-notifications-in-v1070) before using the new methods.
+
+| Operation | Go service and method | TypeScript and PHP class and method |
+| --- | --- | --- |
+| List labels | `ChatAPI.ListLabels` | `ChatApi.listLabels` |
+| Create a label | `ChatAPI.CreateLabel` | `ChatApi.createLabel` |
+| Rename or recolor a label | `ChatAPI.UpdateLabel` | `ChatApi.updateLabel` |
+| Delete a label | `ChatAPI.DeleteLabel` | `ChatApi.deleteLabel` |
+| Add or remove a label on one chat | `ChatAPI.LabelChat` | `ChatApi.labelChat` |
+| Mute or unmute a chat | `ChatAPI.MuteChat` | `ChatApi.muteChat` |
+
+In Go, use `.IncludeLabels(true)` on `ListChats` or `GetChatMessages` to read label IDs.
+Filter chats independently with `.LabelId("5")` on `ListChats`.
+The new Go `Chat` model contains a slice. Use the device ID and chat JID as a map key
+instead of comparing whole chat structs.
+
+| Node.js and PHP method | Label ID filter | Include label IDs | Axios options or PHP content type |
+| --- | --- | --- | --- |
+| `listChats` | 7th | 8th | 9th |
+| `getChatMessages` | — | 10th | 11th |
+
+For clients generated directly from OpenAPI, move trailing request options to argument 9 of
+`listChats` or argument 11 of `getChatMessages`. Otherwise the generator treats them as a label
+filter or inclusion flag. To skip the filter, pass `undefined` in Node.js or `null` in PHP.
+Use `false` for the inclusion flag to keep the original response shape. PHP also supports named arguments.
+
+When renaming a label, omit `color` to keep its current color. Sending `0` selects the first palette color.
+
+## Video calls and Chatwoot inboxes
+
+Upgrade Go clients that poll `GET /call/status`
+before enabling video. The v10.5.0 Go client rejects video status fields.
+
+Check `results.video_calls` in `GET /app/info`. For a video call set both
+`video` and `browser_audio` to true on start or answer. A separate WebSocket
+client handles [audio and video](../voice-calls.md#browser-video-protocol).
+For [automatic Chatwoot inbox setup](../chatwoot.md#creating-the-inbox-automatically),
+set `auto_create` and omit `inbox_id` in the device configuration.
+
+## Profile photos and channels
+
+OpenAPI 10.6.0 adds these [device-scoped actions](../migrasi-v10.md#profile-photos-and-channels-in-v1060).
+Use the channel ID returned by creation to mute or unmute notifications.
+
+| Operation | Go service and method | TypeScript and PHP class and method |
+| --- | --- | --- |
+| Remove the account photo | `UserAPI.UserRemoveAvatar` | `UserApi.userRemoveAvatar` |
+| Create a channel | `NewsletterAPI.CreateNewsletter` | `NewsletterApi.createNewsletter` |
+| Mute a channel | `NewsletterAPI.MuteNewsletter` | `NewsletterApi.muteNewsletter` |
+| Unmute a channel | `NewsletterAPI.UnmuteNewsletter` | `NewsletterApi.unmuteNewsletter` |
+
+## Account and messaging methods
+
+These methods first appeared in OpenAPI 10.5.0. Check the [server flags](../migrasi-v10.md#account-and-messaging-updates) on the deployment you use.
+
+| Operation | Go service and method | TypeScript and PHP class and method |
+| --- | --- | --- |
+| Profile About | `UserAPI.UserChangeAbout` | `UserApi.userChangeAbout` |
+| Poll vote | `MessageAPI.VoteInPoll` | `MessageApi.voteInPoll` |
+| Chat deletion | `ChatAPI.DeleteChat` | `ChatApi.deleteChat` |
+| Member add mode | `GroupAPI.SetGroupMemberAddMode` | `GroupApi.setGroupMemberAddMode` |
+| Join approval | `GroupAPI.SetGroupJoinApproval` | `GroupApi.setGroupJoinApproval` |
+| Styled text status | `SendAPI.SendMessage` | `SendApi.sendMessage` |
+| Custom link preview | `SendAPI.SendLink` | `SendApi.sendLink` |
+| Business indicator | `DeviceAPI.GetDeviceStatus` | `DeviceApi.getDeviceStatus` |
+
+A poll vote uses the original message ID, a request body and the device selector. In Go, pass a non-nil empty slice to withdraw. Node.js and PHP accept an empty array. Sending a link or a text status still takes the device selector and optional idempotency key before the request body in Node.js and PHP. The poll vote action has no idempotency key parameter.
+
+## Joined groups
+
+OpenAPI 10.4.0 adds the optional `participants` query to
+`GET /user/my/groups`. To include members in the same request,
+use `.Participants(true)` in Go or pass `true` after `offset` in Node and PHP.
+If you pass Axios options or the PHP content type positionally, move that
+argument to sixth place and pass `false` in fifth place for summaries only.
+Use the separate participant endpoint for display names.
+
+## CSV Blast and storage
+
+OpenAPI 10.3.0 adds eight Blast operations to the send API.
+Check `GET /app/info` for `results.blast_sends` and use a client generated from
+that contract. The 10.2.0 packages predate Blast.
+
+| SDK | Install for OpenAPI 10.3.0 |
+| --- | --- |
+| Go | `go get github.com/aldinokemal/gowa-sdk-go/v10@v10.3.1` |
+| Node / TypeScript | `npm install @aldinokemal2104/gowa-sdk-node@10.3.0` |
+| PHP | `composer require aldinokemal/gowa-sdk-php:10.3.0` |
+
+For Blast images and videos, use [Go SDK v10.3.1](https://github.com/aldinokemal/gowa-sdk-go/tree/v10.3.1)
+or later, even after upgrading the server to v10.4.0. Go SDK v10.3.0 sends
+these files as `application/octet-stream`. Both GOWA v10.3.0 and v10.4.0
+reject that content type for Blast images and videos.
+
+See the [REST examples](https://docs.gowaoss.dev/examples/scheduled-sends#gowa-blast)
+and [OpenAPI specification](../openapi.yaml) for the CSV and media fields.
+
+Use the same device for preview and creation. Compare the preview's
+`sender_ref` with `GET /devices/{device_id}`. The default device list omits
+this field for compatibility with older clients. Include that value and a unique
+`Idempotency-Key` when creating the campaign. Reuse the key only for an
+unchanged retry. Keep database URIs on the server. Changing chat storage to
+[PostgreSQL](../neon.md) requires no SDK configuration.
+
+## Legacy SDKs
+
+The legacy SDKs published for GOWA v9.11.0 contain OpenAPI 9.7.0 and use the
+following install commands:
+
+| SDK | Install |
+| --- | --- |
+| [Go](https://github.com/aldinokemal/gowa-sdk-go) | `go get github.com/aldinokemal/gowa-sdk-go/v9@v9.11.0` |
+| [Node / TypeScript](https://github.com/aldinokemal/gowa-sdk-node) | `npm install @aldinokemal2104/gowa-sdk-node@9.11.0` |
+| [PHP](https://github.com/aldinokemal/gowa-sdk-php) | `composer require aldinokemal/gowa-sdk-php:9.11.0` |
+
+PHP keeps the `SdkWhatsappWebMultiDevice` namespace. The Go import path includes
+the OpenAPI major version. Node and PHP consumers using an older SDK should
+review generated method signatures when moving to GOWA 9.
+
+## Automatic releases
+
+After both GOWA binary release jobs succeed for a stable tag, GitHub Actions
+sends the tag and its commit SHA to each SDK repository. Each SDK generates from
+that exact `docs/openapi.yaml` when the OpenAPI version increases. Each workflow
+skips versions already covered by its SDK. Go publishes a module tag, Node
+publishes to npm, and PHP publishes a tag for Composer. Configure automatic
+Packagist updates in the PHP repository.
+
+Before changing the API, check all three SDK registries for an unused version.
+An SDK patch can have a higher version than its contract. For example,
+Go SDK v10.3.1 covers OpenAPI 10.3.0.
+
+During the transition, pin new packages explicitly if their OpenAPI version
+sorts below the legacy SDK version `9.11.0`. Node puts those releases on
+npm's `openapi` dist-tag.
+
+The legacy `9.11.0` packages provide OpenAPI `9.7.0` only. If a GOWA release
+uses OpenAPI `9.11.0`, the SDK workflows reject publication because that version
+is already occupied. To publish SDKs for that contract, set `info.version` to
+a higher unused version, such as `9.11.1` if available, before tagging a new
+GOWA release. Install the SDK at that new OpenAPI version once it is published.
+
+Install a GitHub App under `aldinokemal` with repository Contents write access
+and limit the installation to `gowa-sdk-go`, `gowa-sdk-node`, and `gowa-sdk-php`.
+Set `SDK_RELEASE_APP_CLIENT_ID` as a GOWA Actions variable and
+`SDK_RELEASE_APP_PRIVATE_KEY` as a GOWA Actions secret. The dispatch job mints a
+short-lived token separately for each SDK repository. Each SDK's README
+documents any registry setup. GOWA's binary release can run before the SDK
+dispatcher is configured. Its SDK job writes a warning and skips dispatch in
+that case.
+
+Run **Release SDKs** in this repository to dispatch a previously published
+stable GOWA release. For a validation run that does not publish, run the
+individual SDK's release workflow with its publish option unchecked.

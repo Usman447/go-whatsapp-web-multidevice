@@ -5,15 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"sync"
 	"time"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/config"
 	domainApp "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/app"
-	domainChatStorage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chatstorage"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/whatsapp"
 	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
-	"github.com/aldinokemal/go-whatsapp-web-multidevice/ui/websocket"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/validations"
 	fiberUtils "github.com/gofiber/utils/v2"
 	"github.com/sirupsen/logrus"
@@ -44,17 +41,22 @@ func qrCodeDuration(timeout time.Duration) time.Duration {
 	return d
 }
 
-type serviceApp struct {
-	chatStorageRepo domainChatStorage.IChatStorageRepository
-	deviceManager   *whatsapp.DeviceManager
-	loginLocks      sync.Map // device id -> chan struct{}, see lockLogin
+// DeviceNotifier delivers a slot-scoped update to the dashboard when enabled.
+type DeviceNotifier func(code, message, deviceID string)
+
+func (notify DeviceNotifier) send(code, message, deviceID string) {
+	if notify != nil {
+		notify(code, message, deviceID)
+	}
 }
 
-func NewAppService(chatStorageRepo domainChatStorage.IChatStorageRepository, deviceManager *whatsapp.DeviceManager) domainApp.IAppUsecase {
-	return &serviceApp{
-		chatStorageRepo: chatStorageRepo,
-		deviceManager:   deviceManager,
-	}
+type serviceApp struct {
+	deviceManager *whatsapp.DeviceManager
+	notify        DeviceNotifier
+}
+
+func NewAppService(deviceManager *whatsapp.DeviceManager, notify DeviceNotifier) domainApp.IAppUsecase {
+	return &serviceApp{deviceManager: deviceManager, notify: notify}
 }
 
 func (service *serviceApp) Login(ctx context.Context, deviceID string) (response domainApp.LoginResponse, err error) {
@@ -117,6 +119,20 @@ func (service *serviceApp) loginOnce(ctx context.Context, deviceID string) (resp
 		}
 	}
 
+	// A saved session needs a reconnect, not a QR channel. Store.ID is
+	// already populated during pairing, before the session is confirmed.
+	if sender := instance.PairedSender(); sender != nil {
+		if sender.GetClient() != client {
+			return response, pkgError.ErrNotLoggedIn
+		}
+		_ = client.Connect()
+		instance.UpdateStateFromClient()
+		if client.IsLoggedIn() {
+			return response, pkgError.ErrAlreadyLoggedIn
+		}
+		return response, pkgError.ErrSessionSaved
+	}
+
 	gen, started := instance.StartQRLogin()
 	if !started {
 		path, dur, waitErr := instance.WaitQRLogin(ctx)
@@ -130,17 +146,22 @@ func (service *serviceApp) loginOnce(ctx context.Context, deviceID string) (resp
 
 	// Disconnect only when this call owns a new QR socket. A second login while
 	// the phone is scanning must take the reuse path above.
+	if calls := instance.VoiceCalls(client); calls != nil {
+		calls.Disconnect()
+	}
 	client.Disconnect()
 	instance.ClearPasskeyState()
 
 	// Start every QR login on a fresh client. Disconnect emits no event, so the QR
 	// channel of a previous login stays registered on the client and, once its context
 	// expires, disconnects the next session right after its QR code is shown (#851).
-	if client.Store.ID == nil {
-		instance.SetClient(nil)
-		if instance, client, err = service.ensureClient(ctx, deviceID); err != nil {
-			return response, err
+	instance.SetClient(nil)
+	if instance, client, err = service.ensureClient(ctx, deviceID); err != nil {
+		instanceFromSlot, _ := service.deviceManager.GetDevice(deviceID)
+		if instanceFromSlot != nil {
+			instanceFromSlot.EndQRLogin(gen)
 		}
+		return response, err
 	}
 
 	// Use a detached context for the QR channel so the pairing session
@@ -151,7 +172,7 @@ func (service *serviceApp) loginOnce(ctx context.Context, deviceID string) (resp
 	qrCtx, qrCancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	instance.SetQRCancel(gen, qrCancel)
 
-	chImage := make(chan string, 1) // Buffered to prevent goroutine leak
+	chImage := make(chan string, 1)
 	ch, err := client.GetQRChannel(qrCtx)
 	if err != nil {
 		qrCancel()
@@ -175,7 +196,7 @@ func (service *serviceApp) loginOnce(ctx context.Context, deviceID string) (resp
 	go func() {
 		defer qrCancel()
 		defer instance.EndQRLogin(gen)
-		defer close(chImage) // Ensure channel is closed when done
+		defer close(chImage)
 		var currentPath string
 		delivered := false
 		defer func() {
@@ -197,17 +218,15 @@ func (service *serviceApp) loginOnce(ctx context.Context, deviceID string) (resp
 				// A superseded login's channel is never closed; stop with its QR window.
 				return
 			}
-			response.Code = evt.Code
 			// Use (nearly) the full WhatsApp QR lifetime. Halving it made FlexBase
 			// re-call Login() while the phone could still scan, and each Login()
 			// Disconnect()s — producing "can't connect right now" on the phone.
 			duration := qrCodeDuration(evt.Timeout)
-			response.Duration = duration
 			if evt.Event == "code" {
 				qrPath := fmt.Sprintf("%s/scan-qr-%s.png", config.PathQrCode, fiberUtils.UUIDv4())
 				if err := qrcode.WriteFile(evt.Code, qrcode.Medium, 512, qrPath); err != nil {
 					logrus.Errorf("[LOGIN][%s] Error when write qr code to file: %v", deviceID, err)
-					continue // Skip sending if QR generation failed
+					continue
 				}
 				instance.UpdateQRLogin(gen, qrPath, duration)
 				if currentPath != "" && currentPath != qrPath {
@@ -231,7 +250,6 @@ func (service *serviceApp) loginOnce(ctx context.Context, deviceID string) (resp
 					}
 				}
 			} else if evt.Event == whatsmeow.QRChannelEventPasskeyRequest || evt.Event == whatsmeow.QRChannelEventPasskeyResponse {
-				// Passkey events are broadcast by the global event handler and served via /app/passkey endpoints.
 				logrus.Infof("[LOGIN][%s] passkey pairing event: %s", deviceID, evt.Event)
 			} else {
 				logrus.Errorf("[LOGIN][%s] error when get qrCode %s %v", deviceID, evt.Event, evt.Error)
@@ -254,28 +272,50 @@ func (service *serviceApp) loginOnce(ctx context.Context, deviceID string) (resp
 
 	instance.UpdateStateFromClient()
 
-	// Wait for QR image with timeout to prevent hanging
 	select {
 	case imagePath, ok := <-chImage:
 		if !ok {
-			return response, fmt.Errorf("QR channel closed without receiving image")
+			return response, pkgError.ErrQrChannel
 		}
 		response.ImagePath = imagePath
 		if _, dur, ok := instance.CurrentQRLogin(); ok {
 			response.Duration = dur
 		}
 	case <-ctx.Done():
+		qrCancel()
 		return response, ctx.Err()
 	case <-time.After(120 * time.Second):
+		qrCancel()
 		return response, fmt.Errorf("timeout waiting for QR code")
 	}
 
 	return response, nil
 }
 
+// Each request consumes one QR. Drain later rotations and passkey events until
+// whatsmeow finishes pairing or the detached login window expires.
+func forwardFirstQR(ctx context.Context, events <-chan whatsmeow.QRChannelItem, first chan<- whatsmeow.QRChannelItem) {
+	defer close(first)
+	sent := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case item, ok := <-events:
+			if !ok {
+				return
+			}
+			if !sent && item.Event == whatsmeow.QRChannelEventCode {
+				first <- item
+				sent = true
+			}
+		}
+	}
+}
+
 func (service *serviceApp) LoginWithCode(ctx context.Context, deviceID string, phoneNumber string) (loginCode string, err error) {
 	if err = validations.ValidateLoginWithCode(ctx, phoneNumber); err != nil {
-		logrus.Errorf("Error when validate login with code: %s", err.Error())
+		logrus.Errorf("[LOGIN_CODE] Invalid phone number for pairing: %s", err.Error())
 		return loginCode, err
 	}
 
@@ -325,7 +365,10 @@ func (service *serviceApp) LoginWithCode(ctx context.Context, deviceID string, p
 		}
 	}
 
-	logrus.Infof("[LOGIN_CODE][%s] Starting phone pairing for number: %s", deviceID, phoneNumber)
+	// Keep the phone number and the pairing code out of the logs: while the code
+	// is valid, anyone who reads it can link a device to the account. The device
+	// ID is left out too, since a caller may key the device by its phone JID.
+	logrus.Info("[LOGIN_CODE] Starting phone pairing")
 	loginCode, err = client.PairPhone(ctx, phoneNumber, true, whatsmeow.PairClientChrome, "Chrome (Linux)")
 	if err != nil {
 		logrus.Errorf("Error when pairing phone: %s", err.Error())
@@ -333,7 +376,7 @@ func (service *serviceApp) LoginWithCode(ctx context.Context, deviceID string, p
 	}
 
 	instance.UpdateStateFromClient()
-	logrus.Infof("Successfully paired phone with code: %s", loginCode)
+	logrus.Info("[LOGIN_CODE] Pairing code issued")
 	return loginCode, nil
 }
 
@@ -344,7 +387,7 @@ func (service *serviceApp) PasskeyChallenge(_ context.Context, deviceID string) 
 
 	instance, ok := service.deviceManager.GetDevice(deviceID)
 	if !ok || instance == nil {
-		return response, fmt.Errorf("device %s not found", deviceID)
+		return response, pkgError.ErrDeviceNotFound
 	}
 
 	challenge, code, skipHandoffUX := instance.PasskeyState()
@@ -371,7 +414,7 @@ func (service *serviceApp) PasskeyResponse(ctx context.Context, deviceID string,
 
 	instance, ok := service.deviceManager.GetDevice(deviceID)
 	if !ok || instance == nil {
-		return fmt.Errorf("device %s not found", deviceID)
+		return pkgError.ErrDeviceNotFound
 	}
 
 	client := instance.GetClient()
@@ -381,11 +424,11 @@ func (service *serviceApp) PasskeyResponse(ctx context.Context, deviceID string,
 
 	challenge, _, _ := instance.PasskeyState()
 	if challenge == nil {
-		return fmt.Errorf("no pending passkey pairing request for device %s", deviceID)
+		return pkgError.DeviceStateError("no pending passkey pairing request for this device")
 	}
 
 	if !client.IsConnected() {
-		return fmt.Errorf("device %s is not connected, restart login and retry the passkey flow", deviceID)
+		return pkgError.ErrNotConnected
 	}
 
 	if err := client.SendPasskeyResponse(ctx, assertion); err != nil {
@@ -405,7 +448,7 @@ func (service *serviceApp) PasskeyConfirm(ctx context.Context, deviceID string) 
 
 	instance, ok := service.deviceManager.GetDevice(deviceID)
 	if !ok || instance == nil {
-		return fmt.Errorf("device %s not found", deviceID)
+		return pkgError.ErrDeviceNotFound
 	}
 
 	client := instance.GetClient()
@@ -415,11 +458,11 @@ func (service *serviceApp) PasskeyConfirm(ctx context.Context, deviceID string) 
 
 	_, code, _ := instance.PasskeyState()
 	if code == "" {
-		return fmt.Errorf("no pending passkey confirmation for device %s", deviceID)
+		return pkgError.DeviceStateError("no pending passkey confirmation for this device")
 	}
 
 	if !client.IsConnected() {
-		return fmt.Errorf("device %s is not connected, restart login and retry the passkey flow", deviceID)
+		return pkgError.ErrNotConnected
 	}
 
 	if err := client.SendPasskeyConfirmation(ctx); err != nil {
@@ -444,37 +487,27 @@ func (service *serviceApp) Logout(ctx context.Context, deviceID string) error {
 		return err
 	}
 
-	// Broadcast the logout so the UI can refresh without manual polling. The slot is
-	// kept, so the device stays listed (disconnected) and can be re-paired by id.
-	var devices []domainApp.DevicesResponse
-	if list, err := service.FetchDevices(ctx); err == nil {
-		devices = list
-	} else {
-		logrus.WithError(err).Warn("[LOGOUT] failed to fetch devices after logout")
-	}
-
-	websocket.Broadcast <- websocket.BroadcastMessage{
-		Code:    "DEVICE_LOGGED_OUT",
-		Message: fmt.Sprintf("Device %s logged out (slot kept)", deviceID),
-		Result: map[string]any{
-			"device_id": deviceID,
-			"devices":   devices,
-		},
-	}
-
+	service.notify.send("DEVICE_LOGGED_OUT", fmt.Sprintf("Device %s logged out (slot kept)", deviceID), deviceID)
 	return nil
 }
 
-func (service *serviceApp) Reconnect(_ context.Context, deviceID string) (err error) {
-	instance, client, err := service.ensureClient(context.Background(), deviceID)
+func (service *serviceApp) Reconnect(ctx context.Context, deviceID string) (err error) {
+	unlock, err := service.lockLogin(ctx, deviceID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	instance, client, err := service.ensureClient(ctx, deviceID)
 	if err != nil {
 		return err
 	}
 
-	if client.Store == nil || client.Store.ID == nil {
-		return fmt.Errorf("device %s is not logged in (session deleted)", deviceID)
+	if sender := instance.PairedSender(); sender == nil || sender.GetClient() != client {
+		return pkgError.ErrNotLoggedIn
 	}
 
+	instance.VoiceCalls(client).Disconnect()
 	client.Disconnect()
 	err = client.Connect()
 	instance.UpdateStateFromClient()
@@ -484,60 +517,38 @@ func (service *serviceApp) Reconnect(_ context.Context, deviceID string) (err er
 	return err
 }
 
-func (service *serviceApp) Status(_ context.Context, deviceID string) (bool, bool, error) {
+func (service *serviceApp) Status(_ context.Context, deviceID string) (domainApp.StatusResponse, error) {
 	if service.deviceManager == nil {
-		return false, false, fmt.Errorf("device manager not initialized")
+		return domainApp.StatusResponse{}, fmt.Errorf("device manager not initialized")
 	}
 
 	instance, ok := service.deviceManager.GetDevice(deviceID)
 	if !ok || instance == nil {
-		return false, false, fmt.Errorf("device %s not found", deviceID)
+		return domainApp.StatusResponse{}, pkgError.ErrDeviceNotFound
 	}
 
 	instance.UpdateStateFromClient()
-	client := instance.GetClient()
-	if client == nil {
-		return false, false, nil
-	}
-
-	if client.Store == nil || client.Store.ID == nil {
-		return false, false, nil
-	}
-
-	return client.IsConnected(), client.IsLoggedIn(), nil
+	return instance.ConnectionStatus(), nil
 }
 
-func (service *serviceApp) FirstDevice(ctx context.Context) (response domainApp.DevicesResponse, err error) {
-	devices, err := service.FetchDevices(ctx)
-	if err != nil {
-		return response, err
-	}
-	if len(devices) == 0 {
-		return response, fmt.Errorf("no devices available")
-	}
-	return devices[0], nil
-}
-
+// FetchDevices supplies the complete inventory for startup reconnects.
 func (service *serviceApp) FetchDevices(_ context.Context) (response []domainApp.DevicesResponse, err error) {
 	if service.deviceManager == nil {
 		return response, fmt.Errorf("device manager not initialized")
 	}
-
 	for _, inst := range service.deviceManager.ListDevices() {
-		inst.UpdateStateFromClient()
-		name := inst.DisplayName()
-		if name == "" {
-			name = inst.PhoneNumber()
-		}
-
-		response = append(response, domainApp.DevicesResponse{
-			Name:   name,
-			Device: inst.ID(),
-			JID:    inst.JID(),
-		})
+		response = append(response, sessionDevice(inst))
 	}
-
 	return response, nil
+}
+
+func sessionDevice(inst *whatsapp.DeviceInstance) domainApp.DevicesResponse {
+	inst.UpdateStateFromClient()
+	jid, phone, name := inst.Identity()
+	if name == "" {
+		name = phone
+	}
+	return domainApp.DevicesResponse{Name: name, Device: inst.ID(), JID: jid}
 }
 
 func (service *serviceApp) ensureClient(ctx context.Context, deviceID string) (*whatsapp.DeviceInstance, *whatsmeow.Client, error) {
@@ -562,20 +573,13 @@ func (service *serviceApp) ensureClient(ctx context.Context, deviceID string) (*
 	return instance, client, nil
 }
 
-// lockLogin serializes login flows per device. Login swaps an unpaired device's
-// client, which must not happen while an overlapping login is still using it.
-func (service *serviceApp) lockLogin(ctx context.Context, deviceID string) (unlock func(), err error) {
-	value, _ := service.loginLocks.LoadOrStore(deviceID, make(chan struct{}, 1))
-	lock := value.(chan struct{})
-	select {
-	case lock <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
+func (service *serviceApp) lockLogin(ctx context.Context, deviceID string) (func(), error) {
+	if service.deviceManager == nil {
+		return nil, fmt.Errorf("device manager not initialized")
 	}
-	// select picks randomly when both cases are ready; don't run a cancelled request.
-	if err := ctx.Err(); err != nil {
-		<-lock
-		return nil, err
+	instance, ok := service.deviceManager.GetDevice(deviceID)
+	if !ok {
+		return nil, pkgError.ErrDeviceNotFound
 	}
-	return func() { <-lock }, nil
+	return instance.LockLogin(ctx)
 }
