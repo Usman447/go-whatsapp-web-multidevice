@@ -192,7 +192,8 @@ func loadDeviceName(cmd *cobra.Command, name string) {
 		name = config.AppOs
 	}
 	if strings.TrimSpace(name) == "" {
-		config.AppOs = "GOWA"
+		// Gyms do not set APP_OS. WhatsApp shows this on the linked-device list.
+		config.AppOs = "FlexBase"
 		config.DeviceName = config.AppOs + " " + config.AppVersion
 		return
 	}
@@ -414,7 +415,7 @@ func initFlags() {
 		&config.AppOs,
 		"os", "",
 		"",
-		`Full linked device name (defaults to GOWA plus the version)`,
+		`Full linked device name (defaults to FlexBase plus the version)`,
 	)
 	rootCmd.PersistentFlags().StringSliceVarP(
 		&config.AppBasicAuthCredential,
