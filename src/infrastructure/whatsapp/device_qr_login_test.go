@@ -20,13 +20,13 @@ func TestCurrentQRLoginReusesOpenSession(t *testing.T) {
 		t.Fatal("second StartQRLogin must not open another socket")
 	}
 
-	inst.UpdateQRLogin(gen, "statics/qrcode/scan-qr-first.png", 58)
+	inst.UpdateQRLogin(gen, "statics/qrcode/scan-qr-first.png", 58*time.Second)
 	path, dur, ok := inst.CurrentQRLogin()
-	if !ok || path != "statics/qrcode/scan-qr-first.png" || dur != 58 {
+	if !ok || path != "statics/qrcode/scan-qr-first.png" || dur != 58*time.Second {
 		t.Fatalf("live QR = %q %v %v", path, dur, ok)
 	}
 
-	inst.UpdateQRLogin(gen, "statics/qrcode/scan-qr-rotated.png", 18)
+	inst.UpdateQRLogin(gen, "statics/qrcode/scan-qr-rotated.png", 18*time.Second)
 	path, _, ok = inst.CurrentQRLogin()
 	if !ok || path != "statics/qrcode/scan-qr-rotated.png" {
 		t.Fatalf("rotated QR = %q ok=%v", path, ok)
@@ -47,15 +47,15 @@ func TestCurrentQRLoginReusesOpenSession(t *testing.T) {
 func TestStaleQRGenerationDoesNotClearNewerSession(t *testing.T) {
 	inst := NewDeviceInstance("dev", nil, nil)
 	oldGen, _ := inst.StartQRLogin()
-	inst.UpdateQRLogin(oldGen, "old.png", 58)
+	inst.UpdateQRLogin(oldGen, "old.png", 58*time.Second)
 	inst.EndQRLogin(oldGen)
 
 	newGen, started := inst.StartQRLogin()
 	if !started || newGen == oldGen {
 		t.Fatalf("new gen %d started=%v old %d", newGen, started, oldGen)
 	}
-	inst.UpdateQRLogin(newGen, "new.png", 58)
-	inst.UpdateQRLogin(oldGen, "stale.png", 1)
+	inst.UpdateQRLogin(newGen, "new.png", 58*time.Second)
+	inst.UpdateQRLogin(oldGen, "stale.png", time.Second)
 	inst.EndQRLogin(oldGen)
 
 	path, _, ok := inst.CurrentQRLogin()
@@ -76,7 +76,7 @@ func TestWaitQRLoginUnblocksOnFirstImage(t *testing.T) {
 		path, _, err = inst.WaitQRLogin(context.Background())
 	}()
 
-	inst.UpdateQRLogin(gen, "waiting.png", 40)
+	inst.UpdateQRLogin(gen, "waiting.png", 40*time.Second)
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):

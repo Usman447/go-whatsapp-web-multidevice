@@ -38,7 +38,10 @@ func qrCodeDuration(timeout time.Duration) time.Duration {
 	if d < 15 {
 		d = 15
 	}
-	return d
+	// REST and MCP report this value with Duration.Seconds(). Returning the
+	// second count as a Duration made that conversion 0, and FlexBase then
+	// rejected the QR upload.
+	return d * time.Second
 }
 
 // DeviceNotifier delivers a slot-scoped update to the dashboard when enabled.

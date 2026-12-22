@@ -21,13 +21,16 @@ func TestShouldStartFreshQR(t *testing.T) {
 }
 
 func TestQRCodeDurationKeepsMostOfTheCodeLifetime(t *testing.T) {
-	if got := qrCodeDuration(60 * time.Second); got != 58 {
-		t.Fatalf("60s code duration = %v, want 58", got)
+	if got := qrCodeDuration(60 * time.Second); got != 58*time.Second {
+		t.Fatalf("60s code duration = %v, want 58s", got)
 	}
-	if got := qrCodeDuration(20 * time.Second); got != 18 {
-		t.Fatalf("20s code duration = %v, want 18", got)
+	if got := qrCodeDuration(20 * time.Second); got != 18*time.Second {
+		t.Fatalf("20s code duration = %v, want 18s", got)
 	}
-	if got := qrCodeDuration(10 * time.Second); got != 15 {
-		t.Fatalf("short code duration = %v, want 15", got)
+	if got := qrCodeDuration(10 * time.Second); got != 15*time.Second {
+		t.Fatalf("short code duration = %v, want 15s", got)
+	}
+	if got := int(qrCodeDuration(60 * time.Second).Seconds()); got != 58 {
+		t.Fatalf("REST qr_duration = %d, want 58", got)
 	}
 }
