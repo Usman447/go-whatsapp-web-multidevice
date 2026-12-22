@@ -115,7 +115,7 @@ release notes and `GET /app/info` when using a pinned binary or container tag.
 
 For GOWA v10.6.0, use n8n package v4.4.0 and workflow node version 2 to distinguish video offers from voice calls. Start and answer video calls in the dashboard. **Vote in Poll** requires package v4.3.0 or later. The [n8n guide](https://github.com/aldinokemal/n8n-node-gowa#operations) covers the available operations. The server, dashboard and n8n package have separate releases.
 
-For [chat labels and muting in v10.7.0](docs/migrasi-v10.md#chat-labels-and-notifications-in-v1070), use workflow node version 2 with package v4.5.0 once published. On v4.4.0, use an HTTP Request node.
+For [chat labels and muting in v10.7.0](docs/migrasi-v10.md#chat-labels-and-notifications-in-v1070), use workflow node version 2 with package v4.5.0 or later. On v4.4.0, use an HTTP Request node.
 
 For CSV Blast, use package v4.2.0 or later and workflow node version 2. Check that the server reports `blast_sends: true`. Run **Send → Preview Blast**, verify the sender and confirm consent before **Send → Create Blast**.
 
@@ -123,6 +123,10 @@ For CSV Blast, use package v4.2.0 or later and workflow node version 2. Check th
 - Go to **Settings → Community Nodes**, enter `@aldinokemal2104/n8n-nodes-gowa`, and select **Install**.
 
 ## Breaking Changes
+
+### v10.8.0
+
+- **PostgreSQL rollback** — Back up chat storage before upgrading, even with pacing disabled. GOWA v10.7.0 rejects the [new schema](docs/migrasi-v10.md#send-pacing).
 
 ### v10.7.0
 
@@ -258,6 +262,26 @@ For CSV Blast, use package v4.2.0 or later and workflow node version 2. Check th
   - `--presence-pulse-enabled=true` or `WHATSAPP_PRESENCE_PULSE_ENABLED=true` (default: `true`).
   - `--presence-pulse-interval=24h` controls how often each connected device is pulsed.
   - `--presence-pulse-duration=5m` controls how long the account stays `available` before returning to `unavailable`.
+- Opt-in send pacing, to ramp a new number up instead of running into a WhatsApp restriction:
+  - `--send-pacing-enabled=true` with `--send-pacing-daily-limits="20,40,80,160"` caps the sends of each paired
+    account per UTC day. Day 1 starts when the number pairs with the slot. The next entry takes effect at
+    midnight UTC, and the last entry repeats. `--send-pacing-new-chat-limits="5,10,20"` separately caps the direct
+    conversations an account starts per day. Replies never count. GOWA ships no default limits.
+  - A send over a limit is not sent. REST answers `429` with code `SEND_PACING_LIMITED`, a `Retry-After` header and
+    `results.retry_after` in seconds. MCP returns the same code and `retry_after`. This is separate from
+    `WA_REACHOUT_TIMELOCK`, which is WhatsApp's own refusal (error 463).
+  - Scheduled sends and Blast wait for the retry time instead of failing. That time is stored with the schedule
+    and the Blast account, so it survives a restart: raising the limits or turning pacing off does not release a
+    send that is already waiting. After 5 sends in a row that WhatsApp refuses, the account pauses for 15 minutes.
+  - The daily count includes outgoing messages from the linked phone. GOWA remembers counted message IDs
+    until midnight UTC. **After a restart, only messages still in storage count.** Deleted messages and
+    acknowledged messages that could not be saved no longer use the allowance after a restart.
+    Pairing a different number in the same slot restarts both schedules at day 1. Reconnecting or pairing the
+    same number again preserves its age. Neither action clears messages already counted for that account.
+    The auto-reply uses the same allowance and is skipped once it is used up.
+    Reactions, edits, revokes and poll votes are not paced.
+  - If another send temporarily holds the last place, retry in one second or at midnight UTC if sooner.
+    A failed pacing lookup leaves a scheduled send pending for 30 seconds without using an attempt.
 - Webhooks for received messages and other events:
   - `--webhook="http://yourwebhook.site/handler"`
   - Short form: `-w="http://yourwebhook.site/handler"`
@@ -440,7 +464,7 @@ To use environment variables:
 | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | Credentials with read and write access to the media prefix | Required in S3 mode | Supply as secrets |
 | `S3_SESSION_TOKEN` | Session token for temporary credentials | Empty | Supply as a secret |
 | `WHATSAPP_AUTO_REPLY`                   | Auto-reply message                                            | -                                            | `WHATSAPP_AUTO_REPLY="Auto reply message"`    |
-| `WHATSAPP_AUTO_MARK_READ`               | Auto-mark incoming messages as read                           | `false`                                      | `WHATSAPP_AUTO_MARK_READ=true`                |
+| `WHATSAPP_AUTO_MARK_READ`               | Auto-mark incoming messages as read (statuses are skipped)    | `false`                                      | `WHATSAPP_AUTO_MARK_READ=true`                |
 | `WHATSAPP_AUTO_DOWNLOAD_MEDIA`          | Auto-download media from incoming messages                    | `true`                                       | `WHATSAPP_AUTO_DOWNLOAD_MEDIA=false`          |
 | `WHATSAPP_IGNORE_STATUS_MEDIA`          | Ignore downloading status media (status@broadcast)            | `false`                                      | `WHATSAPP_IGNORE_STATUS_MEDIA=true`           |
 | `WHATSAPP_AUTO_REJECT_CALL`             | Auto-reject incoming WhatsApp calls                           | `false`                                      | `WHATSAPP_AUTO_REJECT_CALL=true`              |
@@ -466,6 +490,9 @@ To use environment variables:
 | `WHATSAPP_PRESENCE_PULSE_ENABLED`       | Enable daily available/unavailable presence pulse             | `true`                                       | `WHATSAPP_PRESENCE_PULSE_ENABLED=false`       |
 | `WHATSAPP_PRESENCE_PULSE_INTERVAL`      | Interval between presence pulses                              | `24h`                                        | `WHATSAPP_PRESENCE_PULSE_INTERVAL=24h`        |
 | `WHATSAPP_PRESENCE_PULSE_DURATION`      | Duration to stay available during each pulse                  | `5m`                                         | `WHATSAPP_PRESENCE_PULSE_DURATION=5m`         |
+| `WHATSAPP_SEND_PACING_ENABLED`          | Limit daily sends and new conversations per paired account    | `false`                                      | `WHATSAPP_SEND_PACING_ENABLED=true`           |
+| `WHATSAPP_SEND_PACING_DAILY_LIMITS`     | Sends per UTC day by pairing age, last entry repeats (required when pacing is enabled) | -                    | `WHATSAPP_SEND_PACING_DAILY_LIMITS=20,40,80,160` |
+| `WHATSAPP_SEND_PACING_NEW_CHAT_LIMITS`  | New direct conversations per UTC day, same format (`0` = no cap) | `0`                                       | `WHATSAPP_SEND_PACING_NEW_CHAT_LIMITS=5,10,20` |
 | `CHATWOOT_ENABLED`                      | Enable Chatwoot integration                                   | `false`                                      | `CHATWOOT_ENABLED=true`                       |
 | `CHATWOOT_URL`                          | Chatwoot instance URL                                         | -                                            | `CHATWOOT_URL=https://app.chatwoot.com`       |
 | `CHATWOOT_API_TOKEN`                    | Chatwoot API access token                                     | -                                            | `CHATWOOT_API_TOKEN=your-api-token`           |
